@@ -1,58 +1,77 @@
 import { useEffect, useState } from "react";
 import "./styles/global.css";
+import Auth from "./components/Auth";
 import Ingest from "./components/Ingest";
 import Chat from "./components/Chat";
-import { clearAllSources, deleteSource, fetchSources } from "./services/api";
+import {
+    clearAllSources,
+    clearSession,
+    deleteSource,
+    fetchSources,
+    getStoredToken,
+    getStoredUser,
+} from "./services/api";
 
 function App() {
+    const [user, setUser] = useState(() => (getStoredToken() ? getStoredUser() : null));
     const [sources, setSources] = useState([]);
-    const [loadingSources, setLoadingSources] = useState(true);
+    const [loadingSources, setLoadingSources] = useState(false);
     const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "light");
     const [isSidebarOpen, setSidebarOpen] = useState(true);
 
-    // Responsive sidebar default on mount
     useEffect(() => {
         const handleResize = () => {
-            if (window.innerWidth < 768) {
-                setSidebarOpen(false);
-            } else {
-                setSidebarOpen(true);
-            }
+            setSidebarOpen(window.innerWidth >= 768);
         };
-
         handleResize();
         window.addEventListener("resize", handleResize);
         return () => window.removeEventListener("resize", handleResize);
     }, []);
 
-    // Apply & persist theme
     useEffect(() => {
         document.documentElement.setAttribute("data-theme", theme);
         localStorage.setItem("theme", theme);
     }, [theme]);
 
-    // Load existing knowledge base sources from backend on startup
+    // Auto-logout if any request returns 401
+    useEffect(() => {
+        const handleUnauthorized = () => {
+            setUser(null);
+            setSources([]);
+        };
+        window.addEventListener("rag-unauthorized", handleUnauthorized);
+        return () => window.removeEventListener("rag-unauthorized", handleUnauthorized);
+    }, []);
+
     const loadExistingSources = async () => {
+        if (!getStoredToken()) return;
+        setLoadingSources(true);
         try {
             const data = await fetchSources();
             setSources(data.sources || []);
         } catch (err) {
-            console.error("Failed to fetch existing sources:", err);
+            console.error("Failed to fetch user sources:", err);
         } finally {
             setLoadingSources(false);
         }
     };
 
     useEffect(() => {
-        loadExistingSources();
-    }, []);
+        if (user) {
+            loadExistingSources();
+        } else {
+            setSources([]);
+        }
+    }, [user]);
+
+    const handleLogout = () => {
+        clearSession();
+        setUser(null);
+        setSources([]);
+    };
 
     const toggleTheme = () => {
         setTheme((prev) => (prev === "light" ? "dark" : "light"));
-    };
-
-    const handleIngestComplete = () => {
-        loadExistingSources();
     };
 
     const handleDeleteSource = async (sourceId) => {
@@ -79,9 +98,12 @@ function App() {
         return "ri-sticky-note-line";
     };
 
+    if (!user) {
+        return <Auth onAuthSuccess={(loggedInUser) => setUser(loggedInUser)} />;
+    }
+
     return (
         <div className="app-container">
-            {/* Hamburger Toggle when Sidebar is collapsed */}
             {!isSidebarOpen && (
                 <button
                     type="button"
@@ -93,7 +115,6 @@ function App() {
                 </button>
             )}
 
-            {/* Sidebar */}
             <aside className={`sidebar ${isSidebarOpen ? "" : "collapsed"}`}>
                 <div className="sidebar-content">
                     <div className="sidebar-header">
@@ -109,13 +130,11 @@ function App() {
                         </button>
                     </div>
 
-                    {/* Ingest Component */}
-                    <Ingest onIngestComplete={handleIngestComplete} />
+                    <Ingest onIngestComplete={loadExistingSources} />
 
-                    {/* Active Knowledge Base Sources */}
                     <div className="sources-section">
                         <div className="sources-header">
-                            <span>Knowledge Base ({sources.length})</span>
+                            <span>My Knowledge Base ({sources.length})</span>
                             {sources.length > 0 && (
                                 <button
                                     type="button"
@@ -128,18 +147,23 @@ function App() {
                         </div>
 
                         {loadingSources ? (
-                            <p className="empty-sources-text">Loading sources...</p>
+                            <p className="empty-sources-text">Loading your sources...</p>
                         ) : sources.length === 0 ? (
                             <p className="empty-sources-text">
-                                No documents indexed yet. Add a PDF, URL, or note above.
+                                Your private workspace is empty. Add a PDF, URL, or note above.
                             </p>
                         ) : (
                             <ul className="sources-list">
                                 {sources.map((src) => (
                                     <li key={src.source_id} className="source-item">
-                                        <i className={`${getSourceIcon(src.source_type)} source-type-icon`}></i>
+                                        <i
+                                            className={`${getSourceIcon(src.source_type)} source-type-icon`}
+                                        ></i>
                                         <div className="source-item-info">
-                                            <span className="source-item-name" title={src.source_name}>
+                                            <span
+                                                className="source-item-name"
+                                                title={src.source_name}
+                                            >
                                                 {src.source_name}
                                             </span>
                                             <span className="source-item-meta">
@@ -160,8 +184,21 @@ function App() {
                         )}
                     </div>
 
-                    {/* Footer with Theme Toggle */}
                     <div className="sidebar-footer">
+                        <div className="user-account-bar">
+                            <span className="user-badge">
+                                <i className="ri-user-3-line"></i> {user.username}
+                            </span>
+                            <button
+                                type="button"
+                                className="logout-btn"
+                                onClick={handleLogout}
+                                title="Sign out"
+                            >
+                                <i className="ri-logout-box-r-line"></i> Logout
+                            </button>
+                        </div>
+
                         <button type="button" className="theme-btn" onClick={toggleTheme}>
                             {theme === "light" ? (
                                 <>
@@ -177,17 +214,16 @@ function App() {
                 </div>
             </aside>
 
-            {/* Main Chat Area */}
             <main className="main-content">
                 {sources.length > 0 ? (
-                    <Chat sources={sources} />
+                    <Chat key={user.user_id} sources={sources} />
                 ) : (
                     <div className="welcome-empty-state">
-                        <div className="welcome-emoji">📚</div>
-                        <h2>Multi-Document RAG Assistant</h2>
+                        <div className="welcome-emoji">🔒</div>
+                        <h2>Welcome, {user.username}!</h2>
                         <p>
-                            Upload PDFs, add website URLs, or paste notes in the sidebar to start
-                            asking grounded questions.
+                            Your documents are isolated to your account. Upload PDFs, URLs, or
+                            notes in the sidebar to start chatting.
                         </p>
                     </div>
                 )}

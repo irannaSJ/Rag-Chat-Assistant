@@ -20,6 +20,7 @@ RUN uv pip install --no-cache -r pyproject.toml
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='sentence-transformers/all-MiniLM-L6-v2')"
 
 COPY api ./api
+COPY auth ./auth
 COPY embeddings ./embeddings
 COPY ingestion ./ingestion
 COPY llm ./llm

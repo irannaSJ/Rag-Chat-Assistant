@@ -1,6 +1,6 @@
 [project]
 name = "rag-chat-assistant"
-version = "0.2.0"
+version = "0.3.0"
 description = "Multi-document RAG chat assistant with FastAPI, React, FAISS, and Groq"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,6 +16,8 @@ dependencies = [
   "pydantic",
   "groq",
   "python-dotenv",
+  "pyjwt",
+  "bcrypt"
 ]
 
 [tool.uv]

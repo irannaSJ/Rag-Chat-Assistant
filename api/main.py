@@ -4,11 +4,17 @@ import os
 import shutil
 import uuid
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from auth.security import (
+    authenticate_user,
+    get_current_user,
+    init_user_db,
+    register_user,
+)
 from embeddings.embedder import Embedder
 from ingestion.notes_loader import load_notes_file, load_notes_text
 from ingestion.pdf_loader import load_pdf
@@ -22,16 +28,12 @@ from vectorstore.faiss_store import FAISSVectorStore
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    embedder = Embedder()
-    vector_store = FAISSVectorStore(vector_dim=embedder.dimension)
-    vector_store.load()
-
-    app.state.embedder = embedder
-    app.state.vector_store = vector_store
+    init_user_db()
+    app.state.embedder = Embedder()
     yield
 
 
-app = FastAPI(title="Multi-Document RAG API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Multi-User RAG API", version="0.3.0", lifespan=lifespan)
 
 allowed_origins = [
     "http://localhost:5173",
@@ -41,7 +43,7 @@ allowed_origins = [
 
 extra_origins = os.getenv("ALLOWED_ORIGINS", "")
 if extra_origins:
-    allowed_origins.extend([origin.strip() for origin in extra_origins.split(",") if origin.strip()])
+    allowed_origins.extend([o.strip() for o in extra_origins.split(",") if o.strip()])
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,6 +52,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
 
 
 class WebsiteIngestRequest(BaseModel):
@@ -66,7 +73,16 @@ class ChatRequest(BaseModel):
     top_k: int = 4
 
 
-def _ingest_documents(documents: list[dict], source_id: str) -> dict:
+def _get_user_store(user_id: str) -> FAISSVectorStore:
+    """Load or initialize the isolated FAISS vector store for a specific user."""
+    embedder: Embedder = app.state.embedder
+    user_index_path = f"data/users/{user_id}/faiss.index"
+    store = FAISSVectorStore(vector_dim=embedder.dimension, index_path=user_index_path)
+    store.load()
+    return store
+
+
+def _ingest_documents(documents: list[dict], source_id: str, user_id: str) -> dict:
     if not documents:
         raise HTTPException(
             status_code=422,
@@ -87,7 +103,7 @@ def _ingest_documents(documents: list[dict], source_id: str) -> dict:
         )
 
     embedder: Embedder = app.state.embedder
-    vector_store: FAISSVectorStore = app.state.vector_store
+    vector_store = _get_user_store(user_id)
 
     embedded_chunks = embedder.embed_chunks(all_chunks)
     vector_store.add_embeddings(embedded_chunks)
@@ -108,17 +124,31 @@ def _ingest_documents(documents: list[dict], source_id: str) -> dict:
 
 @app.get("/health")
 async def health():
-    vector_store: FAISSVectorStore = app.state.vector_store
-    return {
-        "status": "ok",
-        "total_chunks": vector_store.total_chunks,
-        "total_sources": len(vector_store.list_sources()),
-    }
+    return {"status": "ok"}
 
+
+# --- AUTHENTICATION ENDPOINTS ---
+
+@app.post("/auth/register")
+async def register(data: AuthRequest):
+    return register_user(data.username, data.password)
+
+
+@app.post("/auth/login")
+async def login(data: AuthRequest):
+    return authenticate_user(data.username, data.password)
+
+
+@app.get("/auth/me")
+async def get_me(current_user: dict = Depends(get_current_user)):
+    return {"user": current_user}
+
+
+# --- USER-ISOLATED SOURCE MANAGEMENT ---
 
 @app.get("/sources")
-async def get_sources():
-    vector_store: FAISSVectorStore = app.state.vector_store
+async def get_sources(current_user: dict = Depends(get_current_user)):
+    vector_store = _get_user_store(current_user["user_id"])
     return {
         "sources": vector_store.list_sources(),
         "total_chunks": vector_store.total_chunks,
@@ -126,8 +156,8 @@ async def get_sources():
 
 
 @app.delete("/sources/{source_id}")
-async def remove_source(source_id: str):
-    vector_store: FAISSVectorStore = app.state.vector_store
+async def remove_source(source_id: str, current_user: dict = Depends(get_current_user)):
+    vector_store = _get_user_store(current_user["user_id"])
     deleted = vector_store.delete_source(source_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Source not found")
@@ -138,26 +168,40 @@ async def remove_source(source_id: str):
 
 
 @app.delete("/sources")
-async def clear_all_sources():
-    vector_store: FAISSVectorStore = app.state.vector_store
+async def clear_all_sources(current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
+    vector_store = _get_user_store(user_id)
     vector_store.clear()
+
+    user_raw_dir = f"data/users/{user_id}/raw"
+    if os.path.exists(user_raw_dir):
+        shutil.rmtree(user_raw_dir, ignore_errors=True)
+
     return {"status": "All sources cleared", "sources": []}
 
 
+# --- USER-ISOLATED INGESTION ---
+
 @app.post("/ingest/pdf")
-async def ingest_pdf(file: UploadFile = File(...)):
+async def ingest_pdf(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
-    os.makedirs("data/raw/pdf", exist_ok=True)
+    user_id = current_user["user_id"]
+    raw_dir = f"data/users/{user_id}/raw/pdf"
+    os.makedirs(raw_dir, exist_ok=True)
+
     source_id = f"pdf_{uuid.uuid4().hex[:10]}"
-    safe_path = f"data/raw/pdf/{source_id}_{os.path.basename(file.filename)}"
+    safe_path = f"{raw_dir}/{source_id}_{os.path.basename(file.filename)}"
 
     try:
         with open(safe_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
         documents = load_pdf(safe_path, source_name=file.filename)
-        return _ingest_documents(documents, source_id=source_id)
+        return _ingest_documents(documents, source_id=source_id, user_id=user_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -165,19 +209,25 @@ async def ingest_pdf(file: UploadFile = File(...)):
 
 
 @app.post("/ingest/notes")
-async def ingest_notes_file(file: UploadFile = File(...)):
+async def ingest_notes_file(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename.")
 
-    os.makedirs("data/raw/notes", exist_ok=True)
+    user_id = current_user["user_id"]
+    raw_dir = f"data/users/{user_id}/raw/notes"
+    os.makedirs(raw_dir, exist_ok=True)
+
     source_id = f"note_{uuid.uuid4().hex[:10]}"
-    safe_path = f"data/raw/notes/{source_id}_{os.path.basename(file.filename)}"
+    safe_path = f"{raw_dir}/{source_id}_{os.path.basename(file.filename)}"
 
     try:
         with open(safe_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
         documents = load_notes_file(safe_path, source_name=file.filename)
-        return _ingest_documents(documents, source_id=source_id)
+        return _ingest_documents(documents, source_id=source_id, user_id=user_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -185,17 +235,27 @@ async def ingest_notes_file(file: UploadFile = File(...)):
 
 
 @app.post("/ingest/notes/text")
-async def ingest_notes_raw(data: TextNoteIngestRequest):
+async def ingest_notes_raw(
+    data: TextNoteIngestRequest,
+    current_user: dict = Depends(get_current_user),
+):
     if not data.content.strip():
         raise HTTPException(status_code=400, detail="Note content cannot be empty.")
 
     source_id = f"note_{uuid.uuid4().hex[:10]}"
     documents = load_notes_text(data.content, source_name=data.title)
-    return _ingest_documents(documents, source_id=source_id)
+    return _ingest_documents(
+        documents,
+        source_id=source_id,
+        user_id=current_user["user_id"],
+    )
 
 
 @app.post("/ingest/website")
-async def ingest_website(data: WebsiteIngestRequest):
+async def ingest_website(
+    data: WebsiteIngestRequest,
+    current_user: dict = Depends(get_current_user),
+):
     url = data.url.strip()
     if not url.startswith(("http://", "https://")):
         url = f"https://{url}"
@@ -203,16 +263,22 @@ async def ingest_website(data: WebsiteIngestRequest):
     try:
         source_id = f"web_{uuid.uuid4().hex[:10]}"
         documents = load_website(url)
-        return _ingest_documents(documents, source_id=source_id)
+        return _ingest_documents(
+            documents,
+            source_id=source_id,
+            user_id=current_user["user_id"],
+        )
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to fetch website: {str(exc)}")
 
 
+# --- USER-ISOLATED RAG CHAT ---
+
 @app.post("/chat")
-async def chat(data: ChatRequest):
-    vector_store: FAISSVectorStore = app.state.vector_store
+async def chat(data: ChatRequest, current_user: dict = Depends(get_current_user)):
+    vector_store = _get_user_store(current_user["user_id"])
     embedder: Embedder = app.state.embedder
 
     if vector_store.total_chunks == 0:
@@ -238,8 +304,8 @@ async def chat(data: ChatRequest):
 
 
 @app.post("/chat-stream")
-async def chat_stream(data: ChatRequest):
-    vector_store: FAISSVectorStore = app.state.vector_store
+async def chat_stream(data: ChatRequest, current_user: dict = Depends(get_current_user)):
+    vector_store = _get_user_store(current_user["user_id"])
     embedder: Embedder = app.state.embedder
 
     def ndjson_line(payload: dict) -> str:
