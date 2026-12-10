@@ -1,89 +1,54 @@
 import { useRef, useState } from "react";
-import {
-    ingestNotesFile,
-    ingestNotesText,
-    ingestPDF,
-    ingestWebsite,
-} from "../services/api";
+import { ingestAuto } from "../services/api";
 import "../styles/ingest.css";
 
 function Ingest({ onIngestComplete }) {
-    const [mode, setMode] = useState("pdf");
-    const [file, setFile] = useState(null);
-    const [url, setUrl] = useState("");
-    const [noteTitle, setNoteTitle] = useState("");
-    const [noteText, setNoteText] = useState("");
-    const [status, setStatus] = useState({ type: "", message: "" });
+    const [files, setFiles] = useState([]);
+    const [text, setText] = useState("");
+    const [isDragging, setIsDragging] = useState(false);
     const [loading, setLoading] = useState(false);
-
+    const [status, setStatus] = useState(null);
     const fileInputRef = useRef(null);
 
-    const switchMode = (nextMode) => {
-        setMode(nextMode);
-        setFile(null);
-        setStatus({ type: "", message: "" });
-        if (fileInputRef.current) {
-            fileInputRef.current.value = "";
-        }
+    const addFiles = (incomingList) => {
+        const incoming = Array.from(incomingList || []);
+        if (!incoming.length) return;
+        setFiles((prev) => [...prev, ...incoming]);
+        setStatus(null);
     };
 
-    const removeFile = () => {
-        setFile(null);
-        setStatus({ type: "", message: "" });
-        if (fileInputRef.current) {
-            fileInputRef.current.value = "";
-        }
+    const removeFile = (index) => {
+        setFiles((prev) => prev.filter((_, idx) => idx !== index));
     };
 
-    const isSubmitDisabled = () => {
-        if (loading) return true;
-        if (mode === "pdf") return !file;
-        if (mode === "website") return !url.trim();
-        if (mode === "notes") return !file && !noteText.trim();
-        return true;
+    const handleDrop = (e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        addFiles(e.dataTransfer.files);
     };
 
-    const handleIngest = async () => {
-        if (isSubmitDisabled()) return;
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        if ((!files.length && !text.trim()) || loading) return;
 
         setLoading(true);
-        setStatus({ type: "info", message: "Processing & indexing..." });
+        setStatus(null);
 
         try {
-            let result;
-
-            if (mode === "pdf") {
-                result = await ingestPDF(file);
-                removeFile();
-            } else if (mode === "website") {
-                result = await ingestWebsite(url.trim());
-                setUrl("");
-            } else if (mode === "notes") {
-                if (file) {
-                    result = await ingestNotesFile(file);
-                    removeFile();
-                } else {
-                    result = await ingestNotesText(
-                        noteTitle.trim() || "Quick Note",
-                        noteText.trim()
-                    );
-                    setNoteTitle("");
-                    setNoteText("");
-                }
-            }
-
+            const res = await ingestAuto({ files, text });
+            const count = res.ingested?.length || 1;
             setStatus({
                 type: "success",
-                message: `Added "${result.source.source_name}" (${result.source.chunk_count} chunks)`,
+                message: `Added ${count} source${count > 1 ? "s" : ""} to your knowledge base.`,
             });
-
-            if (onIngestComplete) {
-                onIngestComplete(result.source);
-            }
+            setFiles([]);
+            setText("");
+            if (fileInputRef.current) fileInputRef.current.value = "";
+            onIngestComplete?.();
         } catch (err) {
             setStatus({
                 type: "error",
-                message: err.message || "Ingestion failed",
+                message: err.message || "Failed to process sources.",
             });
         } finally {
             setLoading(false);
@@ -91,160 +56,65 @@ function Ingest({ onIngestComplete }) {
     };
 
     return (
-        <div className="ingest-container">
-            <div className="ingest-modes">
-                <button
-                    type="button"
-                    className={mode === "pdf" ? "active" : ""}
-                    onClick={() => switchMode("pdf")}
-                >
-                    <i className="ri-file-pdf-line"></i> PDF
-                </button>
-                <button
-                    type="button"
-                    className={mode === "website" ? "active" : ""}
-                    onClick={() => switchMode("website")}
-                >
-                    <i className="ri-global-line"></i> URL
-                </button>
-                <button
-                    type="button"
-                    className={mode === "notes" ? "active" : ""}
-                    onClick={() => switchMode("notes")}
-                >
-                    <i className="ri-sticky-note-line"></i> Notes
-                </button>
+        <form onSubmit={handleSubmit} className="ingest-container">
+            <div
+                className={`drop-zone ${isDragging ? "dragging" : ""}`}
+                onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+            >
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.xlsx,.xlsm,.csv,.docx,.png,.jpg,.jpeg,.webp,.txt,.md"
+                    hidden
+                    onChange={(e) => addFiles(e.target.files)}
+                />
+                <i className="ri-upload-cloud-2-line upload-icon"></i>
+                <p className="drop-text">Drop PDFs, Excel, Images, or Docs</p>
+                <span className="file-hint">Auto-detects tables, scanned pages & charts</span>
             </div>
 
-            {mode === "pdf" && (
-                <>
-                    {!file ? (
-                        <div className="file-upload-area">
-                            <input
-                                ref={fileInputRef}
-                                type="file"
-                                id="pdf-upload"
-                                accept="application/pdf"
-                                onChange={(e) => setFile(e.target.files?.[0] || null)}
-                            />
-                            <label htmlFor="pdf-upload" className="upload-label">
-                                <div className="icon-wrapper">
-                                    <i className="ri-file-upload-line"></i>
-                                </div>
-                                <span className="upload-text">
-                                    <strong>Click to upload</strong> or drag PDF here
-                                </span>
-                                <span className="upload-hint">MAX 10MB</span>
-                            </label>
-                        </div>
-                    ) : (
-                        <div className="file-card">
-                            <div className="file-icon-wrapper">
-                                <i className="ri-file-pdf-2-fill"></i>
-                            </div>
-                            <div className="file-details">
-                                <span className="file-name">{file.name}</span>
-                                <span className="file-size">
-                                    {(file.size / 1024 / 1024).toFixed(2)} MB
-                                </span>
-                            </div>
-                            <button
-                                type="button"
-                                className="remove-btn"
-                                onClick={removeFile}
-                                title="Remove file"
-                            >
-                                <i className="ri-delete-bin-line"></i>
+            {files.length > 0 && (
+                <div className="queued-files">
+                    {files.map((f, idx) => (
+                        <div key={`${f.name}-${idx}`} className="queued-file-chip">
+                            <span title={f.name}>{f.name}</span>
+                            <button type="button" onClick={() => removeFile(idx)}>
+                                ×
                             </button>
                         </div>
-                    )}
-                </>
-            )}
-
-            {mode === "website" && (
-                <input
-                    className="url-input"
-                    type="url"
-                    placeholder="https://example.com/article"
-                    value={url}
-                    onChange={(e) => setUrl(e.target.value)}
-                />
-            )}
-
-            {mode === "notes" && (
-                <div className="notes-input-group">
-                    <input
-                        className="url-input"
-                        type="text"
-                        placeholder="Note title (optional)"
-                        value={noteTitle}
-                        onChange={(e) => setNoteTitle(e.target.value)}
-                        disabled={Boolean(file)}
-                    />
-                    <textarea
-                        className="notes-textarea"
-                        rows={4}
-                        placeholder="Paste notes or text here..."
-                        value={noteText}
-                        onChange={(e) => setNoteText(e.target.value)}
-                        disabled={Boolean(file)}
-                    />
-                    <div className="notes-file-row">
-                        {!file ? (
-                            <label className="notes-file-btn">
-                                <i className="ri-attachment-2"></i> Or attach .txt / .md
-                                <input
-                                    ref={fileInputRef}
-                                    type="file"
-                                    accept=".txt,.md,text/plain,text/markdown"
-                                    hidden
-                                    onChange={(e) => setFile(e.target.files?.[0] || null)}
-                                />
-                            </label>
-                        ) : (
-                            <div className="file-card">
-                                <div className="file-icon-wrapper note-icon">
-                                    <i className="ri-file-text-fill"></i>
-                                </div>
-                                <div className="file-details">
-                                    <span className="file-name">{file.name}</span>
-                                    <span className="file-size">
-                                        {(file.size / 1024).toFixed(1)} KB
-                                    </span>
-                                </div>
-                                <button
-                                    type="button"
-                                    className="remove-btn"
-                                    onClick={removeFile}
-                                    title="Remove file"
-                                >
-                                    <i className="ri-delete-bin-line"></i>
-                                </button>
-                            </div>
-                        )}
-                    </div>
+                    ))}
                 </div>
             )}
 
+            <textarea
+                className="note-textarea"
+                rows={3}
+                placeholder="Paste website URLs or quick notes here..."
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+            />
+
             <button
-                type="button"
+                type="submit"
                 className="ingest-btn"
-                onClick={handleIngest}
-                disabled={isSubmitDisabled()}
+                disabled={loading || (!files.length && !text.trim())}
             >
-                {loading ? (
-                    "Processing..."
-                ) : (
-                    <>
-                        Add to Knowledge Base <i className="ri-add-line"></i>
-                    </>
-                )}
+                {loading ? "Analyzing & Indexing..." : "Add to Knowledge Base"}
             </button>
 
-            {status.message && (
-                <p className={`ingest-status ${status.type}`}>{status.message}</p>
+            {status && (
+                <div className={`status-msg ${status.type}`}>
+                    {status.message}
+                </div>
             )}
-        </div>
+        </form>
     );
 }
 

@@ -218,6 +218,29 @@ export const clearAllSources = async () => {
     return _handleResponse(response);
 };
 
+
+
+
+export const ingestAuto = async ({ files = [], text = "" }) => {
+    const formData = new FormData();
+    for (const file of files) {
+        formData.append("files", file);
+    }
+    if (text.trim()) {
+        formData.append("text", text.trim());
+    }
+
+    const response = await fetch(`${API_BASE_URL}/ingest/auto`, {
+        method: "POST",
+        headers: _authHeaders(),
+        body: formData,
+    });
+    return _handleResponse(response);
+};
+
+
+
+
 export const ingestPDF =  async(file) => {
     const formData = new FormData();
     formData.append("file",file);

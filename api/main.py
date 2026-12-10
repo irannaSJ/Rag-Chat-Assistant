@@ -25,6 +25,9 @@ from prompts.rag_prompt import build_rag_prompt, format_sources
 from retriever.retriever import Retriever
 from vectorstore.faiss_store import FAISSVectorStore
 
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from ingestion.universal_loader import auto_load_file, parse_smart_text_input
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -353,3 +356,71 @@ async def chat_stream(data: ChatRequest, current_user: dict = Depends(get_curren
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+
+@app.post("/ingest/auto")
+async def ingest_auto(
+    files: list[UploadFile] = File(default=[]),
+    text: str = Form(default=""),
+    current_user: dict = Depends(get_current_user),
+):
+    """Unified endpoint: auto-detects uploaded files (PDF/Excel/Image/Docx/Txt), URLs, and raw notes."""
+    user_id = current_user["user_id"]
+    results = []
+    errors = []
+
+    # 1. Process all attached files
+    for file in files:
+        if not file.filename:
+            continue
+        raw_dir = f"data/users/{user_id}/raw/uploads"
+        os.makedirs(raw_dir, exist_ok=True)
+
+        source_id = f"src_{uuid.uuid4().hex[:10]}"
+        safe_path = f"{raw_dir}/{source_id}_{os.path.basename(file.filename)}"
+
+        try:
+            with open(safe_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+            docs = auto_load_file(safe_path, source_name=file.filename)
+            res = _ingest_documents(docs, source_id=source_id, user_id=user_id)
+            results.append(res["source"])
+        except Exception as exc:
+            errors.append(f"{file.filename}: {str(exc)}")
+
+    # 2. Process pasted URLs and/or raw notes
+    if text and text.strip():
+        urls, remaining_note = parse_smart_text_input(text.strip())
+
+        for url in urls:
+            try:
+                source_id = f"web_{uuid.uuid4().hex[:10]}"
+                docs = load_website(url)
+                res = _ingest_documents(docs, source_id=source_id, user_id=user_id)
+                results.append(res["source"])
+            except Exception as exc:
+                errors.append(f"{url}: {str(exc)}")
+
+        if remaining_note:
+            try:
+                source_id = f"note_{uuid.uuid4().hex[:10]}"
+                title_preview = remaining_note.splitlines()[0][:40] or "Quick Note"
+                docs = load_notes_text(remaining_note, source_name=title_preview)
+                res = _ingest_documents(docs, source_id=source_id, user_id=user_id)
+                results.append(res["source"])
+            except Exception as exc:
+                errors.append(f"Note: {str(exc)}")
+
+    if not results and errors:
+        raise HTTPException(status_code=422, detail=" | ".join(errors))
+    if not results:
+        raise HTTPException(status_code=400, detail="Attach files, paste a link, or enter text first.")
+
+    vector_store = _get_user_store(user_id)
+    return {
+        "status": "Ingested successfully",
+        "ingested": results,
+        "errors": errors,
+        "total_sources": len(vector_store.list_sources()),
+    }

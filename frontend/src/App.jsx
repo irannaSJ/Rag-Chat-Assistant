@@ -95,6 +95,9 @@ function App() {
     const getSourceIcon = (type) => {
         if (type === "PDF") return "ri-file-pdf-2-line";
         if (type === "WEBSITE") return "ri-global-line";
+        if (type === "IMAGE") return "ri-image-2-line";
+        if (type === "DOCX") return "ri-file-word-2-line";
+        if (type === "WEBSITE") return "ri-global-line";
         return "ri-sticky-note-line";
     };
 

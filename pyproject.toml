@@ -1,12 +1,15 @@
 [project]
 name = "rag-chat-assistant"
-version = "0.3.0"
-description = "Multi-document RAG chat assistant with FastAPI, React, FAISS, and Groq"
+version = "0.4.0"
+description = "Universal Multimodal Multi-User RAG Assistant"
 requires-python = ">=3.10"
 dependencies = [
   "numpy",
   "requests",
   "pypdf",
+  "pymupdf",
+  "openpyxl",
+  "python-docx",
   "beautifulsoup4",
   "fastembed",
   "faiss-cpu",
@@ -17,7 +20,7 @@ dependencies = [
   "groq",
   "python-dotenv",
   "pyjwt",
-  "bcrypt"
+  "bcrypt",
 ]
 
 [tool.uv]
