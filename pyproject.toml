@@ -9,6 +9,7 @@ dependencies = [
   "pypdf",
   "pymupdf",
   "openpyxl",
+  "xlrd",
   "python-docx",
   "beautifulsoup4",
   "fastembed",

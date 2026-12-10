@@ -41,7 +41,6 @@ function Ingest({ onIngestComplete }) {
                 if (item.kind === "file") {
                     const file = item.getAsFile();
                     if (file) {
-                        // Give pasted screenshots a readable timestamped name
                         const namedFile =
                             file.name === "image.png"
                                 ? new File([file], `pasted-image-${Date.now()}.png`, {
@@ -55,7 +54,6 @@ function Ingest({ onIngestComplete }) {
         }
 
         if (pastedFiles.length > 0) {
-            // Stop the browser from pasting the file path string into the textarea
             e.preventDefault();
             addFiles(pastedFiles);
             return;
@@ -109,8 +107,7 @@ function Ingest({ onIngestComplete }) {
     const getFileBadgeIcon = (fileName) => {
         const lower = fileName.toLowerCase();
         if (lower.endsWith(".pdf")) return "ri-file-pdf-2-line";
-        if (lower.endsWith(".xlsx") || lower.endsWith(".xlsm") || lower.endsWith(".csv"))
-            return "ri-file-excel-2-line";
+        if (/\.(xls|xlsx|xlsm|csv)$/.test(lower)) return "ri-file-excel-2-line";
         if (/\.(png|jpg|jpeg|webp)$/.test(lower)) return "ri-image-2-line";
         if (lower.endsWith(".docx")) return "ri-file-word-2-line";
         return "ri-file-text-line";
@@ -140,7 +137,7 @@ function Ingest({ onIngestComplete }) {
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept=".pdf,.xlsx,.xlsm,.csv,.docx,.png,.jpg,.jpeg,.webp,.txt,.md"
+                    accept=".pdf,.xls,.xlsx,.xlsm,.csv,.docx,.png,.jpg,.jpeg,.webp,.txt,.md"
                     hidden
                     onChange={(e) => addFiles(e.target.files)}
                 />
@@ -148,7 +145,7 @@ function Ingest({ onIngestComplete }) {
                     <i className="ri-upload-cloud-2-line"></i>
                 </div>
                 <p className="drop-text">Drop, paste (Ctrl+V), or browse files</p>
-                <span className="file-hint">PDF, Excel, Images, Word, Text</span>
+                <span className="file-hint">PDF, Excel (.xls/.xlsx), Images, Word, Text</span>
             </div>
 
             {files.length > 0 && (

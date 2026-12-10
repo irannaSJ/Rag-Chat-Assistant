@@ -1,91 +1,44 @@
 import csv
 import os
 import re
+
 from docx import Document as DocxDocument
 import fitz  # PyMuPDF
 from openpyxl import load_workbook
+import xlrd
 
 from ingestion.notes_loader import load_notes_text
 from ingestion.website_loader import load_website
 from llm.vision_client import VisionClient
+from vectorstore.sql_store import UserSQLStore
 
 MAX_VISION_PAGES_PER_PDF = 10
 
 
-def _load_spreadsheet_rows(
-    sheet_name: str,
-    rows: list[list],
-    source_name: str,
-) -> list[dict]:
-    cleaned_rows = [
-        [str(cell).strip() if cell is not None else "" for cell in row]
-        for row in rows
-        if any(cell is not None and str(cell).strip() != "" for cell in row)
-    ]
-    if len(cleaned_rows) < 2:
-        return []
+def _extract_raw_sheets(file_path: str, ext: str) -> list[tuple[str, list[list]]]:
+    """Return list of (sheet_name, rows) for .xlsx, .xlsm, .xls, and .csv."""
+    if ext == ".csv":
+        with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            return [("CSV", list(csv.reader(f)))]
 
-    headers = [
-        h if h else f"Column_{idx + 1}"
-        for idx, h in enumerate(cleaned_rows[0])
-    ]
-    data_rows = cleaned_rows[1:]
+    if ext in (".xlsx", ".xlsm"):
+        wb = load_workbook(file_path, data_only=True, read_only=True)
+        sheets = [
+            (name, [list(r) for r in wb[name].iter_rows(values_only=True)])
+            for name in wb.sheetnames
+        ]
+        wb.close()
+        return sheets
 
-    documents = []
-    numeric_stats: dict[str, list[float]] = {h: [] for h in headers}
-    formatted_lines = []
+    if ext == ".xls":
+        book = xlrd.open_workbook(file_path)
+        sheets = []
+        for sheet in book.sheets():
+            rows = [sheet.row_values(r_idx) for r_idx in range(sheet.nrows)]
+            sheets.append((sheet.name, rows))
+        return sheets
 
-    for row_idx, row in enumerate(data_rows, start=2):
-        pairs = []
-        for col_idx, header in enumerate(headers):
-            val = row[col_idx] if col_idx < len(row) else ""
-            if val != "":
-                pairs.append(f"{header}: {val}")
-                try:
-                    num = float(val.replace(",", "").replace("₹", "").replace("$", ""))
-                    numeric_stats[header].append(num)
-                except ValueError:
-                    pass
-        if pairs:
-            formatted_lines.append(f"Sheet: {sheet_name} | Row {row_idx} | " + " | ".join(pairs))
-
-    if not formatted_lines:
-        return []
-
-    summary_parts = [
-        f"Spreadsheet Summary for '{source_name}' (Sheet: '{sheet_name}'):",
-        f"- Total data rows: {len(formatted_lines)}",
-        f"- Columns: {', '.join(headers)}",
-    ]
-    for header, nums in numeric_stats.items():
-        if len(nums) >= 2:
-            total = sum(nums)
-            avg = total / len(nums)
-            summary_parts.append(
-                f"- {header} stats -> Total: {total:,.2f}, Average: {avg:,.2f}, "
-                f"Min: {min(nums):,.2f}, Max: {max(nums):,.2f}"
-            )
-
-    documents.append({
-        "text": "\n".join(summary_parts),
-        "metadata": {
-            "source_name": source_name,
-            "source_type": "EXCEL",
-            "sheet": sheet_name,
-        },
-    })
-
-    for start in range(0, len(formatted_lines), 15):
-        documents.append({
-            "text": "\n".join(formatted_lines[start : start + 15]),
-            "metadata": {
-                "source_name": source_name,
-                "source_type": "EXCEL",
-                "sheet": sheet_name,
-            },
-        })
-
-    return documents
+    return []
 
 
 def _load_hybrid_pdf(file_path: str, source_name: str) -> list[dict]:
@@ -117,7 +70,9 @@ def _load_hybrid_pdf(file_path: str, source_name: str) -> list[dict]:
         if selectable_text:
             combined_parts.append(selectable_text)
         if vision_text and vision_text not in selectable_text:
-            combined_parts.append(f"[Extracted Visual / Image Content - Page {page_idx}]\n{vision_text}")
+            combined_parts.append(
+                f"[Extracted Visual / Image Content - Page {page_idx}]\n{vision_text}"
+            )
 
         full_page_text = "\n\n".join(combined_parts).strip()
         if full_page_text:
@@ -188,26 +143,39 @@ def _load_docx_file(file_path: str, source_name: str) -> list[dict]:
     }]
 
 
-def auto_load_file(file_path: str, source_name: str) -> list[dict]:
-    """Automatically detect file format and extract structured documents."""
+def auto_load_file(
+    file_path: str,
+    source_name: str,
+    user_id: str,
+    source_id: str,
+) -> list[dict]:
+    """Automatically detect file format and route structured tables to SQLite and text/visuals to FAISS."""
     ext = os.path.splitext(source_name)[1].lower()
+
+    if ext in (".xlsx", ".xlsm", ".xls", ".csv"):
+        sheets = _extract_raw_sheets(file_path, ext)
+        sql_store = UserSQLStore(user_id)
+        all_docs = []
+
+        for sheet_name, rows in sheets:
+            meta_info = sql_store.ingest_sheet(source_id, source_name, sheet_name, rows)
+            if meta_info:
+                all_docs.append({
+                    "text": (
+                        f"Structured Spreadsheet '{source_name}' (Sheet: '{sheet_name}') "
+                        f"loaded into SQL table '{meta_info['table_name']}' with "
+                        f"{meta_info['row_count']} rows and columns: {', '.join(meta_info['columns'])}."
+                    ),
+                    "metadata": {
+                        "source_name": source_name,
+                        "source_type": "EXCEL",
+                        "sheet": sheet_name,
+                    },
+                })
+        return all_docs
 
     if ext == ".pdf":
         return _load_hybrid_pdf(file_path, source_name)
-
-    if ext in (".xlsx", ".xlsm"):
-        wb = load_workbook(file_path, data_only=True, read_only=True)
-        all_docs = []
-        for sheet_name in wb.sheetnames:
-            rows = [list(r) for r in wb[sheet_name].iter_rows(values_only=True)]
-            all_docs.extend(_load_spreadsheet_rows(sheet_name, rows, source_name))
-        wb.close()
-        return all_docs
-
-    if ext == ".csv":
-        with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
-            rows = list(csv.reader(f))
-        return _load_spreadsheet_rows("CSV", rows, source_name)
 
     if ext in (".png", ".jpg", ".jpeg", ".webp"):
         return _load_image_file(file_path, source_name)
@@ -215,7 +183,7 @@ def auto_load_file(file_path: str, source_name: str) -> list[dict]:
     if ext == ".docx":
         return _load_docx_file(file_path, source_name)
 
-    # Fallback for .txt, .md, .json, .py, .csv-like text, etc.
+    # Fallback for .txt, .md, .json, .py, etc.
     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read().strip()
     if not raw_text:
