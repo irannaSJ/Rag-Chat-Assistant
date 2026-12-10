@@ -2,15 +2,10 @@ import base64
 import os
 
 from dotenv import load_dotenv
-import fitz  # PyMuPDF (already installed; used to resize oversized screenshots)
+import fitz  # PyMuPDF
 from groq import Groq
 
 load_dotenv()
-
-VISION_MODELS = [
-    os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
-]
 
 
 def _prepare_image_bytes(image_bytes: bytes, max_dim: int = 1600) -> tuple[bytes, str]:
@@ -36,6 +31,28 @@ class VisionClient:
             raise ValueError("GROQ_API_KEY is not set in environment variables.")
         self.client = Groq(api_key=api_key)
 
+    def _get_vision_models(self) -> list[str]:
+        """Discover active vision-capable models on Groq dynamically."""
+        candidates: list[str] = []
+
+        env_model = os.getenv("GROQ_VISION_MODEL", "").strip()
+        if env_model:
+            candidates.append(env_model)
+
+        try:
+            available = self.client.models.list().data
+            vision_keywords = ("vision", "scout", "maverick", "llava", "vl", "multimodal")
+            for m in available:
+                mid = m.id
+                lower_id = mid.lower()
+                if any(kw in lower_id for kw in vision_keywords):
+                    if mid not in candidates:
+                        candidates.append(mid)
+        except Exception as exc:
+            print(f"[VisionClient] Could not list Groq models: {exc}")
+
+        return candidates
+
     def extract_text_from_image(
         self,
         image_bytes: bytes,
@@ -56,9 +73,16 @@ class VisionClient:
         if context_hint:
             prompt += f"\nContext: {context_hint}"
 
+        vision_models = self._get_vision_models()
+        if not vision_models:
+            msg = "No active vision models are currently enabled on your Groq API account."
+            if raise_on_error:
+                raise RuntimeError(msg)
+            return ""
+
         last_error: Exception | None = None
 
-        for model_name in dict.fromkeys(VISION_MODELS):
+        for model_name in vision_models:
             try:
                 response = self.client.chat.completions.create(
                     model=model_name,
