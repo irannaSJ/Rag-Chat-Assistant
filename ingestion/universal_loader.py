@@ -107,6 +107,7 @@ def _load_image_file(file_path: str, source_name: str) -> list[dict]:
         img_bytes,
         mime_type=mime_type,
         context_hint=f"Image file '{source_name}'",
+        raise_on_error=True,
     )
     if not extracted:
         return []
