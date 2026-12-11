@@ -1,6 +1,5 @@
 from datetime import datetime, timedelta, timezone
 import os
-import sqlite3
 import uuid
 
 import bcrypt
@@ -8,27 +7,37 @@ from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
+import psycopg
+from psycopg.errors import UniqueViolation
 
 load_dotenv()
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-insecure-secret-change-in-prod-32chars")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24 * 7  # 7 days
-DB_PATH = "data/users.db"
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _get_db_conn():
+    if not DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL is not set. Add your Neon Postgres connection string to .env / Render."
+        )
+    return psycopg.connect(DATABASE_URL)
+
+
 def init_user_db() -> None:
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    """Create the users table in Neon Postgres if it does not exist yet."""
+    with _get_db_conn() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """
         )
@@ -63,16 +72,19 @@ def register_user(username: str, password: str) -> dict:
 
     user_id = f"usr_{uuid.uuid4().hex[:12]}"
     pw_hash = hash_password(password)
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(timezone.utc)
 
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _get_db_conn() as conn:
             conn.execute(
-                "INSERT INTO users (user_id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                """
+                INSERT INTO users (user_id, username, password_hash, created_at)
+                VALUES (%s, %s, %s, %s)
+                """,
                 (user_id, clean_username, pw_hash, created_at),
             )
             conn.commit()
-    except sqlite3.IntegrityError:
+    except UniqueViolation:
         raise HTTPException(status_code=409, detail="Username is already taken.")
 
     token = create_access_token(user_id, clean_username)
@@ -85,9 +97,9 @@ def register_user(username: str, password: str) -> dict:
 
 def authenticate_user(username: str, password: str) -> dict:
     clean_username = username.strip().lower()
-    with sqlite3.connect(DB_PATH) as conn:
+    with _get_db_conn() as conn:
         row = conn.execute(
-            "SELECT user_id, username, password_hash FROM users WHERE username = ?",
+            "SELECT user_id, username, password_hash FROM users WHERE username = %s",
             (clean_username,),
         ).fetchone()
 

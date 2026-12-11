@@ -22,6 +22,7 @@ dependencies = [
   "python-dotenv",
   "pyjwt",
   "bcrypt",
+  "psycopg[binary]",
 ]
 
 [tool.uv]
